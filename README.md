@@ -17,12 +17,17 @@ click *More info → Run anyway*, or [build it yourself](#build) from source.
   - keep awake until turned off, or for 30 min / 1 / 2 / 4 hours;
   - **Keep screen on** — required on laptops with Modern Standby (S0), which otherwise go to sleep as soon as the display turns off;
   - **Stay awake with the lid closed** (plus **…also on battery**);
-  - **Simulate activity** — presses the invisible F15 key every 50 s (only works while the session is unlocked);
+  - **Simulate activity** — periodically resets the Windows idle timer (only works while the session is unlocked);
   - Notifications, Start with Windows, Exit.
 
 ## How it works
 
 - Sleep is prevented with the official `SetThreadExecutionState` API, so it works on the lock screen too.
+- **Simulate activity** resets the Windows idle timer
+  (`SetThreadExecutionState` alone does not). It sends a neutral input event — the key-up of an
+  unassigned virtual-key code — only after 40 s without real input, at most every 50 s: nothing is
+  typed (unlike F15, which terminals turn into a `~`), the cursor does not move, and while you are
+  actually working nothing is sent at all.
 - The lid close action is read from your current power plan (plugged in and on battery), saved to
   `%APPDATA%\Nottambulo\lid-backup.txt`, set to *Do nothing*, and restored exactly as it was when you turn the app off.
   If the app crashes or the PC loses power, the original setting is restored on the next start.

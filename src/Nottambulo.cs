@@ -1,5 +1,6 @@
 // Windows tray app that keeps the PC awake (even with the screen locked and the lid closed),
-// e.g. so long-running jobs and AI agents can keep working, and can simulate user activity with F15.
+// e.g. so long-running jobs and AI agents can keep working, and can simulate user activity
+// to keep the Windows idle timer from expiring.
 // Builds with the .NET Framework 4.x csc.exe that ships with Windows (C# 5): see build.ps1.
 
 using System;
@@ -64,14 +65,45 @@ namespace Nottambulo
         public const uint ES_CONTINUOUS = 0x80000000;
         public const uint ES_SYSTEM_REQUIRED = 0x00000001;
         public const uint ES_DISPLAY_REQUIRED = 0x00000002;
-        public const byte VK_F15 = 0x7E;
-        public const uint KEYEVENTF_KEYUP = 0x0002;
+        // 0x97-0x9F are unassigned virtual-key codes: no key, no character.
+        const byte VK_UNASSIGNED = 0x97;
+        const uint KEYEVENTF_KEYUP = 0x0002;
 
         [DllImport("kernel32.dll")]
         public static extern uint SetThreadExecutionState(uint flags);
 
         [DllImport("user32.dll")]
-        public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extraInfo);
+        static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extraInfo);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        /// Milliseconds since the last keyboard/mouse input (real or simulated).
+        /// Note that SetThreadExecutionState does not reset this counter.
+        public static uint IdleMilliseconds()
+        {
+            var info = new LASTINPUTINFO();
+            info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            if (!GetLastInputInfo(ref info)) return 0;
+            // TickCount and dwTime share the same clock and wrap together.
+            return unchecked((uint)Environment.TickCount - info.dwTime);
+        }
+
+        /// Resets the Windows idle timer without typing or moving anything:
+        /// a key-up for a virtual key that does not exist. Terminals never see
+        /// a character (unlike F15, which they translate into an escape sequence
+        /// ending in "~"), the cursor stays put, and no modifier is ever held down.
+        public static void SimulateUserActivity()
+        {
+            keybd_event(VK_UNASSIGNED, 0, KEYEVENTF_KEYUP, new UIntPtr(0x4E4F5454u)); // "NOTT" tag
+        }
 
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr handle);
@@ -367,7 +399,8 @@ namespace Nottambulo
 
     class TrayApp : ApplicationContext
     {
-        const int F15IntervalSeconds = 50;
+        const int ActivityIntervalSeconds = 50;     // min seconds between simulated events
+        const uint ActivityIdleThresholdMs = 40000; // only simulate after 40 s without real input
 
         static readonly string LidBackupPath = Path.Combine(Settings.Dir, "lid-backup.txt");
         readonly object lidLock = new object();
@@ -382,7 +415,7 @@ namespace Nottambulo
 
         bool active;
         DateTime? until;
-        int f15Counter;
+        int activityCounter;
 
         public TrayApp()
         {
@@ -448,10 +481,10 @@ namespace Nottambulo
                 if (active && settings.LidDoNothing) { RestoreLid(); ApplyLid(); }
             });
             lidBatteryItem.Enabled = settings.LidDoNothing;
-            activityItem = Check("Simulate activity (F15 every 50 s)", settings.SimulateActivity, v =>
+            activityItem = Check("Simulate activity", settings.SimulateActivity, v =>
             {
                 settings.SimulateActivity = v;
-                f15Counter = 0;
+                activityCounter = 0;
             });
             menu.Items.Add(new ToolStripSeparator());
             notifyItem = Check("Notifications", settings.Notifications, v => settings.Notifications = v);
@@ -492,7 +525,7 @@ namespace Nottambulo
             if (!active)
             {
                 active = true;
-                f15Counter = 0;
+                activityCounter = 0;
                 ApplyExecutionState();
                 if (settings.LidDoNothing) ApplyLid();
                 timer.Start();
@@ -529,11 +562,19 @@ namespace Nottambulo
                 Deactivate("Time's up: normal sleep settings are back.");
                 return;
             }
-            if (settings.SimulateActivity && ++f15Counter >= F15IntervalSeconds)
+            if (settings.SimulateActivity)
             {
-                f15Counter = 0;
-                Native.keybd_event(Native.VK_F15, 0, 0, UIntPtr.Zero);
-                Native.keybd_event(Native.VK_F15, 0, Native.KEYEVENTF_KEYUP, UIntPtr.Zero);
+                if (activityCounter < ActivityIntervalSeconds) activityCounter++;
+                // While the user is actually typing/clicking, send nothing at all:
+                // their real input already resets the idle timer. The capped
+                // counter also rate-limits retries if the event is ever blocked
+                // (e.g. an elevated window in the foreground, UIPI).
+                if (activityCounter >= ActivityIntervalSeconds &&
+                    Native.IdleMilliseconds() >= ActivityIdleThresholdMs)
+                {
+                    activityCounter = 0;
+                    Native.SimulateUserActivity();
+                }
             }
             UpdateUi();
         }
